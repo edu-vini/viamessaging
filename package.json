@@ -1,0 +1,38 @@
+{
+  "name": "via-messaging-api",
+  "version": "1.0.0",
+  "description": "WhatsApp Web-based API engineered with behavioral anti-ban protections, human cadence simulation, spintax, and chip warm-up protocols.",
+  "main": "dist/index.js",
+  "scripts": {
+    "build": "tsc",
+    "start": "node dist/index.js",
+    "dev": "tsx watch src/index.ts"
+  },
+  "keywords": [
+    "whatsapp",
+    "api",
+    "baileys",
+    "anti-ban",
+    "messaging",
+    "automation"
+  ],
+  "author": "ViAMessaging",
+  "license": "MIT",
+  "dependencies": {
+    "@whiskeysockets/baileys": "^6.7.19",
+    "@fastify/cors": "^10.0.2",
+    "@fastify/sensible": "^6.0.3",
+    "dotenv": "^16.4.7",
+    "fastify": "^5.2.1",
+    "pino": "^9.6.0",
+    "pino-pretty": "^13.0.0",
+    "qrcode": "^1.5.4",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.9",
+    "@types/qrcode": "^1.5.5",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.2"
+  }
+}
