@@ -11,6 +11,7 @@ import { accountRoutes } from './routes/account.routes';
 import { authService } from './admin/auth.service';
 import { accountStore } from './accounts/accountStore';
 import { tenantManager } from './accounts/tenantManager';
+import { FAVICON_SVG } from './utils/favicon';
 
 async function bootstrap() {
   const app = Fastify({
@@ -39,6 +40,8 @@ async function bootstrap() {
       reqPath.startsWith('/admin/api/') ||
       reqPath === '/dashboard' ||
       reqPath === '/health' ||
+      reqPath === '/favicon.svg' ||
+      reqPath === '/favicon.ico' ||
       reqPath === '/'
     ) {
       return;
@@ -130,6 +133,18 @@ async function bootstrap() {
       success: false,
       message: 'Acesso não autorizado. Envie o cabeçalho "x-api-key" com o token da conta.',
     });
+  });
+
+  // Favicon (SVG)
+  app.get('/favicon.svg', async (_req, reply) => {
+    return reply
+      .header('Cache-Control', 'public, max-age=86400')
+      .type('image/svg+xml')
+      .send(FAVICON_SVG);
+  });
+
+  app.get('/favicon.ico', async (_req, reply) => {
+    return reply.redirect('/favicon.svg');
   });
 
   // Health check endpoint

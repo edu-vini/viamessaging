@@ -65,6 +65,7 @@ export const authRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
         <meta charset="UTF-8">
         <meta name="viewport" content="width=device-width, initial-scale=1.0">
         <title>ViAMessaging - Conexão WhatsApp</title>
+        <link rel="icon" type="image/svg+xml" href="/favicon.svg">
         <meta http-equiv="refresh" content="5">
         <style>
           * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; }
