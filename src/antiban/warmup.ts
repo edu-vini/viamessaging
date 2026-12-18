@@ -9,6 +9,7 @@ export interface DailyWarmupData {
   inboundCount: number;
   failedCount: number;
   profile: 'NEW_CHIP' | 'WARMING' | 'MATURE' | 'CUSTOM';
+  customDailyLimit?: number;
 }
 
 const PROFILE_LIMITS = {
@@ -20,10 +21,20 @@ const PROFILE_LIMITS = {
 
 export class WarmupTracker {
   private filePath: string;
+  private defaultProfile: 'NEW_CHIP' | 'WARMING' | 'MATURE' | 'CUSTOM';
+  private defaultCustomDailyLimit: number;
   private currentData: DailyWarmupData;
 
-  constructor() {
-    this.filePath = path.join(config.dataDir, 'warmup_state.json');
+  constructor(
+    dataDir: string = config.dataDir,
+    options?: {
+      defaultProfile?: 'NEW_CHIP' | 'WARMING' | 'MATURE' | 'CUSTOM';
+      defaultCustomDailyLimit?: number;
+    }
+  ) {
+    this.filePath = path.join(dataDir, 'warmup_state.json');
+    this.defaultProfile = options?.defaultProfile || config.antiban.warmupProfile;
+    this.defaultCustomDailyLimit = options?.defaultCustomDailyLimit || config.antiban.customDailyLimit;
     this.currentData = this.loadState();
   }
 
@@ -50,7 +61,8 @@ export class WarmupTracker {
       sentCount: 0,
       inboundCount: 0,
       failedCount: 0,
-      profile: config.antiban.warmupProfile,
+      profile: this.defaultProfile,
+      customDailyLimit: this.defaultCustomDailyLimit,
     };
   }
 
@@ -68,7 +80,7 @@ export class WarmupTracker {
 
   public getDailyLimit(): number {
     if (this.currentData.profile === 'CUSTOM') {
-      return config.antiban.customDailyLimit;
+      return this.currentData.customDailyLimit ?? this.defaultCustomDailyLimit;
     }
     return PROFILE_LIMITS[this.currentData.profile] || 20;
   }
@@ -83,6 +95,7 @@ export class WarmupTracker {
         inboundCount: 0,
         failedCount: 0,
         profile: this.currentData.profile,
+        customDailyLimit: this.currentData.customDailyLimit,
       };
       this.saveState();
     }
@@ -119,7 +132,7 @@ export class WarmupTracker {
   public setProfile(profile: 'NEW_CHIP' | 'WARMING' | 'MATURE' | 'CUSTOM', customLimit?: number): void {
     this.currentData.profile = profile;
     if (customLimit !== undefined) {
-      config.antiban.customDailyLimit = customLimit;
+      this.currentData.customDailyLimit = customLimit;
     }
     this.saveState();
   }

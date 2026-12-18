@@ -1,8 +1,14 @@
 node_modules
 dist
 data/sessions
+data/accounts
+data/accounts.json
 data/*.log
 .env
+.env*.local
+.env.deploy
+.secrets/
+*.token
 npm-debug.log*
 yarn-debug.log*
 yarn-error.log*

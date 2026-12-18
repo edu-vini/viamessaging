@@ -1,18 +1,28 @@
 import { FastifyInstance, FastifyPluginAsync } from 'fastify';
-import { waClient } from '../whatsapp/client';
+import { z } from 'zod';
+
+const PairingCodeSchema = z.object({
+  phone: z.string().min(10, 'Informe o número completo com DDI + DDD (ex: 5511999998888)'),
+});
 
 export const authRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
   // Status da Conexão
   app.get('/auth/status', async (req, reply) => {
     return reply.send({
       success: true,
-      data: waClient.getStatus(),
+      accountId: req.tenant.accountId,
+      data: req.tenant.waClient.getStatus(),
     });
   });
 
   // Página HTML interativa com QR Code e auto-refresh
   app.get('/auth/qr', async (req, reply) => {
-    const status = waClient.getStatus();
+    const client = req.tenant.waClient;
+    let status = client.getStatus();
+    if (status.state === 'DISCONNECTED') {
+      client.initialize();
+      status = client.getStatus();
+    }
 
     let bodyContent = '';
 
@@ -82,29 +92,67 @@ export const authRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
 
   // QR Code em JSON / Raw Data URL
   app.get('/auth/qr.raw', async (req, reply) => {
-    const status = waClient.getStatus();
+    const client = req.tenant.waClient;
+    let status = client.getStatus();
+    if (status.state === 'DISCONNECTED') {
+      client.initialize();
+      status = client.getStatus();
+    }
     if (!status.qrCodeDataUrl) {
-      return reply.status(404).send({
+      return reply.status(status.state === 'CONNECTED' ? 409 : 202).send({
         success: false,
-        message: status.state === 'CONNECTED' ? 'WhatsApp já está conectado.' : 'QR Code ainda não disponível.',
+        accountId: req.tenant.accountId,
+        state: status.state,
+        message: status.state === 'CONNECTED' ? 'WhatsApp já está conectado.' : 'QR Code ainda em geração. Tente novamente em alguns segundos.',
       });
     }
 
     return reply.send({
       success: true,
+      accountId: req.tenant.accountId,
+      state: status.state,
       qrDataUrl: status.qrCodeDataUrl,
     });
   });
 
+  // Pareamento via Código Numérico (sem câmera / sem QR Code)
+  app.post('/auth/pairing-code', async (req, reply) => {
+    const parsed = PairingCodeSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return reply.status(400).send({
+        success: false,
+        errors: parsed.error.format(),
+      });
+    }
+
+    try {
+      const code = await req.tenant.waClient.requestPairingCode(parsed.data.phone);
+      return reply.send({
+        success: true,
+        accountId: req.tenant.accountId,
+        phone: parsed.data.phone.replace(/\D/g, ''),
+        pairingCode: code,
+        message: 'No WhatsApp do celular, acesse Aparelhos Conectados > Conectar aparelho > Conectar com número de telefone e digite o código.',
+      });
+    } catch (err: any) {
+      return reply.status(422).send({
+        success: false,
+        message: err.message || 'Não foi possível gerar o código de pareamento.',
+      });
+    }
+  });
+
   // Logout / Desconectar e Resetar Sessão
   app.post('/auth/logout', async (req, reply) => {
-    waClient.clearSession();
+    const client = req.tenant.waClient;
+    client.clearSession();
     setTimeout(() => {
-      waClient.initialize();
+      client.initialize();
     }, 1000);
 
     return reply.send({
       success: true,
+      accountId: req.tenant.accountId,
       message: 'Sessão desconectada e limpa. Novo QR Code será gerado em instantes.',
     });
   });

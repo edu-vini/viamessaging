@@ -2,15 +2,18 @@ import fs from 'fs';
 import path from 'path';
 import { config } from '../config';
 import { logger } from '../utils/logger';
-import { warmupTracker } from '../antiban/warmup';
+import { WarmupTracker, warmupTracker } from '../antiban/warmup';
 import { sanitizePhoneNumber } from '../utils/phone';
 
 export interface StoredMessage {
   id: string;
+  waMessageId?: string;
+  source?: 'api' | 'phone';
   direction: 'outbound' | 'inbound';
   phone: string;
   formattedPhone: string;
   jid: string;
+  isGroup?: boolean;
   contactName?: string;
   content: string;
   originalContent?: string;
@@ -24,6 +27,7 @@ export interface ContactSummary {
   phone: string;
   formattedPhone: string;
   jid: string;
+  isGroup?: boolean;
   name?: string;
   totalSent: number;
   totalReceived: number;
@@ -34,9 +38,14 @@ export interface ContactSummary {
   responseRate: number; // 0 a 100
 }
 
+export function isGroupJid(jid?: string): boolean {
+  return typeof jid === 'string' && jid.endsWith('@g.us');
+}
+
 export interface MessageStoreData {
   messages: StoredMessage[];
   contacts: Record<string, ContactSummary>;
+  addressBook?: Record<string, string>;
   baselineSent: number;
   baselineInbound: number;
   lastUpdated: string;
@@ -57,13 +66,52 @@ export function formatPhoneReadable(phone: string): string {
 }
 
 export class MessageStore {
+  private dataDir: string;
   private filePath: string;
+  private warmup: WarmupTracker;
   private data: MessageStoreData;
   private saveTimeout: NodeJS.Timeout | null = null;
 
-  constructor() {
-    this.filePath = path.join(config.dataDir, 'messages_store.json');
+  constructor(dataDir: string = config.dataDir, warmup: WarmupTracker = warmupTracker) {
+    this.dataDir = dataDir;
+    this.filePath = path.join(dataDir, 'messages_store.json');
+    this.warmup = warmup;
     this.data = this.loadData();
+    this.normalizeGroupPoisonedContacts();
+  }
+
+  /**
+   * Corrige contatos que foram criados a partir de mensagens de grupo (@g.us),
+   * mas possuem mensagens diretas (individuais) registradas no histórico.
+   */
+  private normalizeGroupPoisonedContacts(): void {
+    let changed = false;
+    for (const contact of Object.values(this.data.contacts)) {
+      if (!isGroupJid(contact.jid) && !contact.isGroup) continue;
+
+      const directMsgs = this.data.messages.filter(m => m.phone === contact.phone && !isGroupJid(m.jid));
+      if (directMsgs.length === 0) continue;
+
+      const preferred = directMsgs.find(m => m.jid.endsWith('@s.whatsapp.net')) || directMsgs[0];
+      contact.jid = preferred.jid;
+      contact.isGroup = false;
+      changed = true;
+    }
+
+    if (changed) {
+      this.scheduleSave();
+    }
+  }
+
+  private applyContactChatType(contact: ContactSummary, jid: string, isGroup: boolean): void {
+    if (!isGroup) {
+      if (isGroupJid(contact.jid) || !contact.jid || jid.endsWith('@s.whatsapp.net')) {
+        contact.jid = jid;
+      }
+      contact.isGroup = false;
+    } else {
+      contact.isGroup = contact.isGroup ?? true;
+    }
   }
 
   private loadData(): MessageStoreData {
@@ -72,6 +120,7 @@ export class MessageStore {
         const raw = fs.readFileSync(this.filePath, 'utf-8');
         const parsed = JSON.parse(raw);
         if (Array.isArray(parsed.messages) && parsed.contacts) {
+          parsed.addressBook = parsed.addressBook || {};
           return parsed;
         }
       }
@@ -83,7 +132,7 @@ export class MessageStore {
     let baselineSent = 0;
     let baselineInbound = 0;
     try {
-      const warmupFile = path.join(config.dataDir, 'warmup_state.json');
+      const warmupFile = path.join(this.dataDir, 'warmup_state.json');
       if (fs.existsSync(warmupFile)) {
         const warmupData = JSON.parse(fs.readFileSync(warmupFile, 'utf-8'));
         baselineSent = Number(warmupData.sentCount) || 0;
@@ -94,6 +143,7 @@ export class MessageStore {
     return {
       messages: [],
       contacts: {},
+      addressBook: {},
       baselineSent,
       baselineInbound,
       lastUpdated: new Date().toISOString(),
@@ -124,6 +174,8 @@ export class MessageStore {
 
   public recordOutbound(params: {
     id: string;
+    waMessageId?: string;
+    source?: 'api' | 'phone';
     phone: string;
     jid?: string;
     content: string;
@@ -133,17 +185,42 @@ export class MessageStore {
     error?: string;
     timestamp?: string;
   }): StoredMessage {
+    const existingMsg = this.data.messages.find(m =>
+      m.id === params.id ||
+      (params.waMessageId && (m.id === params.waMessageId || m.waMessageId === params.waMessageId))
+    );
+
+    if (existingMsg) {
+      if (params.source === 'api') {
+        existingMsg.source = 'api';
+        existingMsg.waMessageId = params.waMessageId || existingMsg.waMessageId;
+        existingMsg.originalContent = params.originalContent ?? existingMsg.originalContent;
+        existingMsg.priority = params.priority ?? existingMsg.priority;
+        existingMsg.status = params.status;
+        existingMsg.error = params.error;
+        this.scheduleSave();
+      }
+      return existingMsg;
+    }
+
     const cleanPhone = sanitizePhoneNumber(params.phone);
     const jid = params.jid || `${cleanPhone}@s.whatsapp.net`;
+    const isGroup = isGroupJid(jid);
     const formatted = formatPhoneReadable(cleanPhone);
     const time = params.timestamp || new Date().toISOString();
+    const existingContact = this.data.contacts[cleanPhone];
+    const savedName = this.data.addressBook?.[cleanPhone];
 
     const storedMsg: StoredMessage = {
       id: params.id,
+      waMessageId: params.waMessageId,
+      source: params.source || 'api',
       direction: 'outbound',
       phone: cleanPhone,
       formattedPhone: formatted,
       jid,
+      isGroup,
+      contactName: savedName || existingContact?.name,
       content: params.content,
       originalContent: params.originalContent,
       status: params.status,
@@ -159,10 +236,12 @@ export class MessageStore {
     }
 
     // Atualiza ou cria contato
-    const contact = this.data.contacts[cleanPhone] || {
+    const contact = existingContact || {
       phone: cleanPhone,
       formattedPhone: formatted,
       jid,
+      isGroup,
+      name: savedName,
       totalSent: 0,
       totalReceived: 0,
       lastDirection: 'outbound',
@@ -171,6 +250,12 @@ export class MessageStore {
       hasResponded: false,
       responseRate: 0,
     };
+
+    if (savedName) {
+      contact.name = savedName;
+    }
+
+    this.applyContactChatType(contact, jid, isGroup);
 
     if (params.status === 'SENT') {
       contact.totalSent++;
@@ -196,8 +281,10 @@ export class MessageStore {
     timestamp?: string;
   }): StoredMessage {
     const cleanPhone = sanitizePhoneNumber(params.phone);
+    const isGroup = isGroupJid(params.jid);
     const formatted = formatPhoneReadable(cleanPhone);
     const time = params.timestamp || new Date().toISOString();
+    const savedName = this.data.addressBook?.[cleanPhone];
 
     const storedMsg: StoredMessage = {
       id: params.id,
@@ -205,7 +292,8 @@ export class MessageStore {
       phone: cleanPhone,
       formattedPhone: formatted,
       jid: params.jid,
-      contactName: params.pushName,
+      isGroup,
+      contactName: savedName || params.pushName,
       content: params.text,
       status: 'RECEIVED',
       timestamp: time,
@@ -220,7 +308,8 @@ export class MessageStore {
       phone: cleanPhone,
       formattedPhone: formatted,
       jid: params.jid,
-      name: params.pushName,
+      isGroup,
+      name: savedName || params.pushName,
       totalSent: 0,
       totalReceived: 0,
       lastDirection: 'inbound',
@@ -230,7 +319,11 @@ export class MessageStore {
       responseRate: 100,
     };
 
-    if (params.pushName && (!contact.name || contact.name === 'Desconhecido')) {
+    this.applyContactChatType(contact, params.jid, isGroup);
+
+    if (savedName) {
+      contact.name = savedName;
+    } else if (params.pushName && (!contact.name || contact.name === 'Desconhecido')) {
       contact.name = params.pushName;
     }
     contact.totalReceived++;
@@ -247,37 +340,198 @@ export class MessageStore {
     return storedMsg;
   }
 
+  public upsertSavedContactNames(entries: Array<{ phone: string; name: string }>): number {
+    this.data.addressBook = this.data.addressBook || {};
+    let updatedCount = 0;
+
+    for (const entry of entries) {
+      const cleanPhone = sanitizePhoneNumber(entry.phone);
+      const trimmedName = (entry.name || '').trim();
+      if (!cleanPhone || !trimmedName) continue;
+
+      let entryUpdated = false;
+      if (this.data.addressBook[cleanPhone] !== trimmedName) {
+        this.data.addressBook[cleanPhone] = trimmedName;
+        entryUpdated = true;
+      }
+
+      const contact = this.data.contacts[cleanPhone];
+      if (contact && contact.name !== trimmedName) {
+        contact.name = trimmedName;
+        entryUpdated = true;
+      }
+
+      if (entryUpdated) {
+        updatedCount++;
+      }
+    }
+
+    if (updatedCount > 0) {
+      this.scheduleSave();
+    }
+
+    return updatedCount;
+  }
+
+  public mergeLidContact(lidPhone: string, realPhone: string, realJid?: string): boolean {
+    const cleanLid = sanitizePhoneNumber(lidPhone);
+    const cleanReal = sanitizePhoneNumber(realPhone);
+    if (!cleanLid || !cleanReal || cleanLid === cleanReal) {
+      return false;
+    }
+
+    const lidJid = `${cleanLid}@lid`;
+    const lidContact = this.data.contacts[cleanLid];
+    const hasLidMessages = this.data.messages.some(m => m.phone === cleanLid || m.jid === lidJid);
+
+    if (!lidContact && !hasLidMessages) {
+      return false;
+    }
+
+    const normalizedJid = realJid || `${cleanReal}@s.whatsapp.net`;
+    const formatted = formatPhoneReadable(cleanReal);
+
+    for (const msg of this.data.messages) {
+      if (msg.phone === cleanLid || msg.jid === lidJid) {
+        msg.phone = cleanReal;
+        msg.formattedPhone = formatted;
+        msg.jid = normalizedJid;
+        msg.isGroup = false;
+      }
+    }
+
+    if (lidContact) {
+      const realContact = this.data.contacts[cleanReal];
+      if (realContact) {
+        const savedName = this.data.addressBook?.[cleanReal];
+        const bestName =
+          savedName ||
+          (realContact.name && realContact.name !== 'Desconhecido'
+            ? realContact.name
+            : lidContact.name);
+        const totalSent = (realContact.totalSent || 0) + (lidContact.totalSent || 0);
+        const totalReceived = (realContact.totalReceived || 0) + (lidContact.totalReceived || 0);
+        const lidTime = new Date(lidContact.lastTimestamp).getTime() || 0;
+        const realTime = new Date(realContact.lastTimestamp).getTime() || 0;
+        const useLidAsLatest = lidTime > realTime;
+
+        realContact.name = bestName;
+        realContact.phone = cleanReal;
+        realContact.formattedPhone = formatted;
+        realContact.jid = normalizedJid;
+        realContact.isGroup = false;
+        realContact.totalSent = totalSent;
+        realContact.totalReceived = totalReceived;
+        realContact.hasResponded = Boolean(realContact.hasResponded || lidContact.hasResponded || totalReceived > 0);
+        realContact.responseRate = totalSent > 0
+          ? Math.min(100, Math.round((totalReceived / totalSent) * 100))
+          : (totalReceived > 0 ? 100 : 0);
+
+        if (useLidAsLatest) {
+          realContact.lastDirection = lidContact.lastDirection;
+          realContact.lastMessage = lidContact.lastMessage;
+          realContact.lastTimestamp = lidContact.lastTimestamp;
+        }
+      } else {
+        this.data.contacts[cleanReal] = {
+          ...lidContact,
+          phone: cleanReal,
+          formattedPhone: formatted,
+          jid: normalizedJid,
+          isGroup: false,
+        };
+      }
+      delete this.data.contacts[cleanLid];
+    }
+
+    this.scheduleSave();
+    return true;
+  }
+
+  public reconcileLidContactsFromSessions(sessionDir: string): number {
+    if (!fs.existsSync(sessionDir)) {
+      return 0;
+    }
+
+    const lidPhones = new Set<string>();
+    for (const contact of Object.values(this.data.contacts)) {
+      if (contact.jid?.endsWith('@lid')) {
+        lidPhones.add(sanitizePhoneNumber(contact.phone));
+      }
+    }
+    for (const msg of this.data.messages) {
+      if (msg.jid?.endsWith('@lid')) {
+        lidPhones.add(sanitizePhoneNumber(msg.phone));
+      }
+    }
+
+    let mergedCount = 0;
+    for (const lidPhone of lidPhones) {
+      if (!lidPhone) continue;
+      const mappingFile = path.join(sessionDir, `lid-mapping-${lidPhone}_reverse.json`);
+      if (!fs.existsSync(mappingFile)) continue;
+
+      try {
+        const raw = fs.readFileSync(mappingFile, 'utf-8');
+        const parsed = JSON.parse(raw);
+        if (typeof parsed === 'string' && parsed.trim()) {
+          const realPhone = sanitizePhoneNumber(parsed.replace(/:.*$/, ''));
+          if (realPhone && this.mergeLidContact(lidPhone, realPhone, `${realPhone}@s.whatsapp.net`)) {
+            mergedCount++;
+          }
+        }
+      } catch (err) {
+        logger.warn({ err, lidPhone }, 'Falha ao ler arquivo de mapeamento @lid.');
+      }
+    }
+
+    if (mergedCount > 0) {
+      this.persistNow();
+      logger.info({ mergedCount }, 'Contatos @lid unificados com números reais.');
+    }
+
+    return mergedCount;
+  }
+
   public getOverviewStats() {
-    const warmupStats = warmupTracker.getStats();
+    const warmupStats = this.warmup.getStats();
     const today = new Date().toISOString().slice(0, 10);
 
-    // Contagens reais das mensagens registradas
-    const allOutbound = this.data.messages.filter(m => m.direction === 'outbound');
-    const allInbound = this.data.messages.filter(m => m.direction === 'inbound');
+    // Apenas mensagens individuais (pessoas, sem grupos)
+    const directMessages = this.data.messages.filter(m => !isGroupJid(m.jid));
+    const allOutbound = directMessages.filter(m => m.direction === 'outbound');
+    const allInbound = directMessages.filter(m => m.direction === 'inbound');
 
-    const totalSent = Math.max(allOutbound.filter(m => m.status === 'SENT').length, this.data.baselineSent);
-    const totalReceived = Math.max(allInbound.length, this.data.baselineInbound);
-    const totalFailed = allOutbound.filter(m => m.status === 'FAILED').length + (warmupStats.failedToday || 0);
+    const totalSent = allOutbound.filter(m => m.status === 'SENT').length;
+    const totalReceived = allInbound.length;
+    const totalFailed = allOutbound.filter(m => m.status === 'FAILED').length;
 
-    const sentToday = warmupStats.sentToday;
-    const receivedToday = warmupStats.inboundReceivedToday;
-    const failedToday = warmupStats.failedToday;
+    const sentToday = allOutbound.filter(m => m.status === 'SENT' && m.timestamp.slice(0, 10) === today).length;
+    const receivedToday = allInbound.filter(m => m.timestamp.slice(0, 10) === today).length;
+    const failedToday = allOutbound.filter(m => m.status === 'FAILED' && m.timestamp.slice(0, 10) === today).length;
 
     const contactsList = Object.values(this.data.contacts);
-    const totalContacts = contactsList.length;
-    const contactsResponded = contactsList.filter(c => c.totalReceived > 0).length;
+    const directContacts = contactsList.filter(c => !isGroupJid(c.jid));
+    const totalContacts = directContacts.length;
+    const directContactsCount = directContacts.length;
+    const groupContactsCount = contactsList.filter(c => isGroupJid(c.jid)).length;
+    const contactsResponded = directContacts.filter(c => c.totalReceived > 0).length;
 
-    // Taxa de resposta de contatos (%)
+    const totalMessages = directMessages.length;
+    const directMessagesCount = directMessages.length;
+    const groupMessagesCount = this.data.messages.filter(m => isGroupJid(m.jid)).length;
+
+    // Taxa de resposta de contatos individuais (%)
     const contactResponseRate = totalContacts > 0
       ? Math.round((contactsResponded / totalContacts) * 100)
-      : (totalSent > 0 && totalReceived > 0 ? Math.min(100, Math.round((totalReceived / totalSent) * 100)) : 0);
+      : 0;
 
     // Razão de mensagens recebidas / enviadas
     const dialogRatio = totalSent > 0
       ? (totalReceived / totalSent).toFixed(2)
       : '0.00';
 
-    // Cálculo dos últimos 7 dias para gráficos
+    // Cálculo dos últimos 7 dias para gráficos (apenas mensagens individuais)
     const daysMap: Record<string, { sent: number; received: number }> = {};
     for (let i = 6; i >= 0; i--) {
       const d = new Date();
@@ -286,8 +540,7 @@ export class MessageStore {
       daysMap[dayStr] = { sent: 0, received: 0 };
     }
 
-    // Preenche com mensagens gravadas
-    for (const msg of this.data.messages) {
+    for (const msg of directMessages) {
       const day = msg.timestamp.slice(0, 10);
       if (daysMap[day]) {
         if (msg.direction === 'outbound' && msg.status === 'SENT') {
@@ -298,11 +551,54 @@ export class MessageStore {
       }
     }
 
-    // Se hoje tem contagem maior no warmupTracker, sincroniza no gráfico
-    if (daysMap[today]) {
-      daysMap[today].sent = Math.max(daysMap[today].sent, sentToday);
-      daysMap[today].received = Math.max(daysMap[today].received, receivedToday);
+    const weekdayShort = ['Dom', 'Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb'];
+    const weekdayFull = ['Domingo', 'Segunda-feira', 'Terça-feira', 'Quarta-feira', 'Quinta-feira', 'Sexta-feira', 'Sábado'];
+
+    // Agregação por dia da semana (Seg -> Dom, apenas mensagens individuais)
+    const weekdayBuckets: Array<{ dayIndex: number; shortName: string; dayName: string; sent: number; received: number; total: number }> = [1, 2, 3, 4, 5, 6, 0].map((idx) => ({
+      dayIndex: idx,
+      shortName: weekdayShort[idx],
+      dayName: weekdayFull[idx],
+      sent: 0,
+      received: 0,
+      total: 0,
+    }));
+    const bucketByDayIndex = new Map(weekdayBuckets.map((b) => [b.dayIndex, b]));
+
+    for (const msg of directMessages) {
+      const dt = new Date(msg.timestamp);
+      if (Number.isNaN(dt.getTime())) continue;
+      const bucket = bucketByDayIndex.get(dt.getDay());
+      if (!bucket) continue;
+      if (msg.direction === 'outbound' && msg.status === 'SENT') {
+        bucket.sent++;
+        bucket.total++;
+      } else if (msg.direction === 'inbound') {
+        bucket.received++;
+        bucket.total++;
+      }
     }
+
+    const history7Days = Object.entries(daysMap).map(([date, counts]) => {
+      const [y, m, d] = date.split('-').map(Number);
+      const dt = new Date(y, m - 1, d);
+      const dayIdx = dt.getDay();
+      return {
+        date,
+        label: `${date.slice(8, 10)}/${date.slice(5, 7)}`,
+        weekday: weekdayShort[dayIdx],
+        weekdayLabel: `${weekdayShort[dayIdx]} ${date.slice(8, 10)}/${date.slice(5, 7)}`,
+        sent: counts.sent,
+        received: counts.received,
+      };
+    });
+
+    const sum7Sent = history7Days.reduce((acc, d) => acc + d.sent, 0);
+    const sum7Received = history7Days.reduce((acc, d) => acc + d.received, 0);
+    const avgSentPerDay = Number((sum7Sent / 7).toFixed(1));
+    const avgReceivedPerDay = Number((sum7Received / 7).toFixed(1));
+
+    const peakBucket = weekdayBuckets.reduce((best, cur) => (cur.total > best.total ? cur : best), weekdayBuckets[0]);
 
     return {
       totalSent,
@@ -316,15 +612,19 @@ export class MessageStore {
       profile: warmupStats.profile,
       healthStatus: warmupStats.healthStatus,
       totalContacts,
+      directContactsCount,
+      groupContactsCount,
+      totalMessages,
+      directMessagesCount,
+      groupMessagesCount,
       contactsResponded,
       contactResponseRate,
       dialogRatio,
-      history7Days: Object.entries(daysMap).map(([date, counts]) => ({
-        date,
-        label: `${date.slice(8, 10)}/${date.slice(5, 7)}`,
-        sent: counts.sent,
-        received: counts.received,
-      })),
+      avgSentPerDay,
+      avgReceivedPerDay,
+      peakWeekday: peakBucket.total > 0 ? peakBucket.dayName : '-',
+      weekdayStats: weekdayBuckets,
+      history7Days,
     };
   }
 
@@ -335,11 +635,22 @@ export class MessageStore {
     direction?: 'all' | 'outbound' | 'inbound';
     status?: string;
     search?: string;
+    chatType?: 'all' | 'direct' | 'group';
   }) {
     const page = Math.max(1, filters.page || 1);
     const limit = Math.min(100, Math.max(1, filters.limit || 20));
 
+    const allCount = this.data.messages.length;
+    const groupCount = this.data.messages.filter(m => isGroupJid(m.jid)).length;
+    const directCount = allCount - groupCount;
+
     let list = this.data.messages;
+
+    if (filters.chatType === 'group') {
+      list = list.filter(m => isGroupJid(m.jid));
+    } else if (filters.chatType === 'direct') {
+      list = list.filter(m => !isGroupJid(m.jid));
+    }
 
     if (filters.phone) {
       const clean = sanitizePhoneNumber(filters.phone);
@@ -356,16 +667,23 @@ export class MessageStore {
 
     if (filters.search) {
       const q = filters.search.toLowerCase();
-      list = list.filter(m =>
-        m.phone.includes(q) ||
-        m.content.toLowerCase().includes(q) ||
-        (m.contactName && m.contactName.toLowerCase().includes(q))
-      );
+      list = list.filter(m => {
+        const resolvedName = m.contactName || this.data.contacts[m.phone]?.name;
+        return (
+          m.phone.includes(q) ||
+          m.content.toLowerCase().includes(q) ||
+          (resolvedName && resolvedName.toLowerCase().includes(q))
+        );
+      });
     }
 
     const total = list.length;
     const startIndex = (page - 1) * limit;
-    const paginated = list.slice(startIndex, startIndex + limit);
+    const paginated = list.slice(startIndex, startIndex + limit).map(m => ({
+      ...m,
+      isGroup: isGroupJid(m.jid),
+      contactName: this.data.addressBook?.[m.phone] || m.contactName || this.data.contacts[m.phone]?.name,
+    }));
 
     return {
       messages: paginated,
@@ -373,6 +691,11 @@ export class MessageStore {
       page,
       limit,
       totalPages: Math.ceil(total / limit) || 1,
+      counts: {
+        all: allCount,
+        direct: directCount,
+        group: groupCount,
+      },
     };
   }
 
@@ -381,12 +704,24 @@ export class MessageStore {
     limit?: number;
     search?: string;
     respondedOnly?: boolean;
+    chatType?: 'all' | 'direct' | 'group';
     sortBy?: 'lastTimestamp' | 'totalSent' | 'totalReceived';
   }) {
     const page = Math.max(1, filters.page || 1);
     const limit = Math.min(100, Math.max(1, filters.limit || 25));
 
-    let list = Object.values(this.data.contacts);
+    const allContacts = Object.values(this.data.contacts);
+    const allCount = allContacts.length;
+    const groupCount = allContacts.filter(c => isGroupJid(c.jid)).length;
+    const directCount = allCount - groupCount;
+
+    let list = allContacts;
+
+    if (filters.chatType === 'group') {
+      list = list.filter(c => isGroupJid(c.jid));
+    } else if (filters.chatType === 'direct') {
+      list = list.filter(c => !isGroupJid(c.jid));
+    }
 
     if (filters.respondedOnly) {
       list = list.filter(c => c.hasResponded);
@@ -411,7 +746,11 @@ export class MessageStore {
 
     const total = list.length;
     const startIndex = (page - 1) * limit;
-    const paginated = list.slice(startIndex, startIndex + limit);
+    const paginated = list.slice(startIndex, startIndex + limit).map(c => ({
+      ...c,
+      name: this.data.addressBook?.[c.phone] || c.name,
+      isGroup: isGroupJid(c.jid),
+    }));
 
     return {
       contacts: paginated,
@@ -419,16 +758,30 @@ export class MessageStore {
       page,
       limit,
       totalPages: Math.ceil(total / limit) || 1,
+      counts: {
+        all: allCount,
+        direct: directCount,
+        group: groupCount,
+      },
     };
   }
 
   public getConversation(phone: string): { contact?: ContactSummary; messages: StoredMessage[] } {
     const cleanPhone = sanitizePhoneNumber(phone);
-    const contact = this.data.contacts[cleanPhone];
+    const rawContact = this.data.contacts[cleanPhone];
+    const savedName = this.data.addressBook?.[cleanPhone];
+    const contact = rawContact
+      ? { ...rawContact, name: savedName || rawContact.name, isGroup: isGroupJid(rawContact.jid) }
+      : undefined;
     const messages = this.data.messages
       .filter(m => m.phone === cleanPhone)
       .slice()
-      .reverse(); // Ordem cronológica para exibição no chat
+      .reverse() // Ordem cronológica para exibição no chat
+      .map(m => ({
+        ...m,
+        isGroup: isGroupJid(m.jid),
+        contactName: savedName || m.contactName || contact?.name,
+      }));
 
     return {
       contact,
@@ -436,13 +789,18 @@ export class MessageStore {
     };
   }
 
-  public exportCsv(type: 'messages' | 'contacts'): string {
+  public exportCsv(type: 'messages' | 'contacts', chatType: 'all' | 'direct' | 'group' = 'all'): string {
     if (type === 'contacts') {
-      const headers = ['Telefone', 'TelefoneFormatado', 'Nome', 'Enviadas', 'Recebidas', 'Respondeu', 'TaxaResposta', 'UltimaInteracao', 'UltimaMensagem'];
-      const rows = Object.values(this.data.contacts).map(c => [
+      const headers = ['Telefone', 'TelefoneFormatado', 'Nome', 'Tipo', 'Enviadas', 'Recebidas', 'Respondeu', 'TaxaResposta', 'UltimaInteracao', 'UltimaMensagem'];
+      let contacts = Object.values(this.data.contacts);
+      if (chatType === 'group') contacts = contacts.filter(c => isGroupJid(c.jid));
+      else if (chatType === 'direct') contacts = contacts.filter(c => !isGroupJid(c.jid));
+
+      const rows = contacts.map(c => [
         `"${c.phone}"`,
         `"${c.formattedPhone}"`,
         `"${(c.name || '').replace(/"/g, '""')}"`,
+        isGroupJid(c.jid) ? 'GRUPO' : 'NUMERO',
         c.totalSent,
         c.totalReceived,
         c.hasResponded ? 'SIM' : 'NAO',
@@ -453,13 +811,18 @@ export class MessageStore {
       return [headers.join(','), ...rows.map(r => r.join(','))].join('\n');
     }
 
-    const headers = ['ID', 'DataHora', 'Direcao', 'Telefone', 'Nome', 'Status', 'Prioridade', 'Mensagem', 'Erro'];
-    const rows = this.data.messages.map(m => [
+    const headers = ['ID', 'DataHora', 'Tipo', 'Direcao', 'Telefone', 'Nome', 'Status', 'Prioridade', 'Mensagem', 'Erro'];
+    let messages = this.data.messages;
+    if (chatType === 'group') messages = messages.filter(m => isGroupJid(m.jid));
+    else if (chatType === 'direct') messages = messages.filter(m => !isGroupJid(m.jid));
+
+    const rows = messages.map(m => [
       `"${m.id}"`,
       `"${m.timestamp}"`,
+      isGroupJid(m.jid) ? 'GRUPO' : 'NUMERO',
       m.direction === 'outbound' ? 'ENVIADA' : 'RECEBIDA',
       `"${m.phone}"`,
-      `"${(m.contactName || '').replace(/"/g, '""')}"`,
+      `"${(m.contactName || this.data.contacts[m.phone]?.name || '').replace(/"/g, '""')}"`,
       m.status,
       m.priority || 'normal',
       `"${m.content.replace(/"/g, '""')}"`,

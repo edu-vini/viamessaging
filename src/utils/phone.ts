@@ -50,3 +50,14 @@ export function getBrazilianPhoneVariations(phone: string): string[] {
 
   return [`${clean}@s.whatsapp.net`];
 }
+
+/**
+ * Normaliza um JID de grupo do WhatsApp.
+ * Se vier vazio, retorna ''. Se vier apenas o ID numérico/string sem '@', adiciona '@g.us'.
+ */
+export function normalizeGroupJid(groupJid?: string | null): string {
+  const trimmed = (groupJid || '').trim();
+  if (!trimmed) return '';
+  if (trimmed.includes('@')) return trimmed;
+  return `${trimmed}@g.us`;
+}

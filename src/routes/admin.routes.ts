@@ -4,10 +4,8 @@ import { renderAdminHtml } from '../admin/admin.view';
 import { renderLoginHtml } from '../admin/login.view';
 import { authService } from '../admin/auth.service';
 import { config } from '../config';
-import { messageStore } from '../storage/messageStore';
-import { antiBanQueue } from '../antiban/queue';
-import { warmupTracker } from '../antiban/warmup';
-import { waClient } from '../whatsapp/client';
+import { accountStore } from '../accounts/accountStore';
+import { tenantManager } from '../accounts/tenantManager';
 import { getBrazilianPhoneVariations } from '../utils/phone';
 
 const LoginSchema = z.object({
@@ -32,24 +30,100 @@ const ProfileUpdateSchema = z.object({
   customLimit: z.number().int().positive().optional(),
 });
 
+const GroupCaptureUpdateSchema = z.object({
+  captureGroupMessages: z.boolean().optional(),
+  captureGroupJid: z.string().optional(),
+});
+
+const AccountSettingsPatchSchema = z.object({
+  name: z.string().min(2, 'Nome deve ter pelo menos 2 caracteres').optional(),
+  webhookUrl: z.string().url('webhookUrl inválida').optional().or(z.literal('')),
+  captureGroupMessages: z.boolean().optional(),
+  captureGroupJid: z.string().optional(),
+  antiban: z
+    .object({
+      minDelaySeconds: z.number().int().min(1).optional(),
+      maxDelaySeconds: z.number().int().min(1).optional(),
+      simulateTyping: z.boolean().optional(),
+      minTypingSeconds: z.number().int().min(1).optional(),
+      maxTypingSeconds: z.number().int().min(1).optional(),
+      coolDownEveryN: z.number().int().min(1).optional(),
+      coolDownMinutes: z.number().int().min(1).optional(),
+      nightSleepEnabled: z.boolean().optional(),
+      nightSleepStartHour: z.number().int().min(0).max(23).optional(),
+      nightSleepEndHour: z.number().int().min(0).max(23).optional(),
+      warmupProfile: z.enum(['NEW_CHIP', 'WARMING', 'MATURE', 'CUSTOM']).optional(),
+      customDailyLimit: z.number().int().positive().optional(),
+    })
+    .optional(),
+});
+
 export const adminRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
   // Hook de Proteção para rotas /admin/api/*
   app.addHook('preHandler', async (req, reply) => {
-    if (!req.url.startsWith('/admin/api/') || req.url === '/admin/api/login') {
+    const reqPath = req.url.split('?')[0];
+    if (!reqPath.startsWith('/admin/api/') || reqPath === '/admin/api/login') {
       return;
     }
 
     const token = authService.extractToken(req);
-    const isTokenValid = authService.validateSessionToken(token);
+    const session = authService.getSession(token);
     const providedKey = req.headers['x-api-key'] || (req.query as any)?.key;
-    const isKeyValid = config.apiKey && providedKey === config.apiKey;
+    const isKeyValid = Boolean(config.apiKey && providedKey === config.apiKey);
 
-    if (!isTokenValid && !isKeyValid) {
+    if (!session && !isKeyValid) {
       return reply.status(401).send({
         success: false,
         message: 'Sessão expirada ou não autorizada. Faça login novamente.',
       });
     }
+
+    const queryAccountId = ((req.query as any)?.accountId || req.headers['x-account-id'] || '') as string;
+
+    if (session && session.role === 'account') {
+      if (!session.accountId) {
+        return reply.status(403).send({ success: false, message: 'Sessão de conta inválida.' });
+      }
+      if (queryAccountId && queryAccountId !== session.accountId) {
+        return reply.status(403).send({ success: false, message: 'Acesso negado a outra conta.' });
+      }
+      const acc = accountStore.findById(session.accountId);
+      if (!acc || !acc.active) {
+        return reply.status(403).send({ success: false, message: 'Conta desativada ou não encontrada.' });
+      }
+      req.account = acc;
+      req.tenant = tenantManager.getTenant(acc.id);
+      req.isMaster = false;
+      (req as any).adminSession = session;
+      return;
+    }
+
+    // Sessão de Administrador ou Master API Key
+    req.isMaster = true;
+    (req as any).adminSession = session || { username: 'admin', role: 'admin' };
+
+    if (reqPath === '/admin/api/me' || reqPath === '/admin/api/logout') {
+      return;
+    }
+
+    if (!queryAccountId) {
+      return reply.status(400).send({
+        success: false,
+        message: 'Selecione uma conta para acessar este recurso.',
+      });
+    }
+
+    if (queryAccountId !== 'default') {
+      const acc = accountStore.findById(queryAccountId);
+      if (!acc) {
+        return reply.status(404).send({
+          success: false,
+          message: `Conta "${queryAccountId}" não encontrada.`,
+        });
+      }
+      req.account = acc;
+    }
+    req.tenant = tenantManager.getTenant(queryAccountId);
   });
 
   // 1. Tela de Login HTML
@@ -78,7 +152,7 @@ export const adminRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
     return reply.redirect('/admin');
   });
 
-  // 3. API de Login (Usuário e Senha)
+  // 3. API de Login (Administrador ou Usuário da Conta)
   app.post('/admin/api/login', async (req, reply) => {
     const parsed = LoginSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -89,14 +163,15 @@ export const adminRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
     }
 
     const { username, password } = parsed.data;
-    if (!authService.validateCredentials(username, password)) {
+    const authResult = authService.authenticate(username, password);
+    if (!authResult) {
       return reply.status(401).send({
         success: false,
         message: 'Usuário ou senha incorretos.',
       });
     }
 
-    const session = authService.createSession(username);
+    const session = authService.createSession(authResult);
     reply.header('Set-Cookie', `viamessaging_session=${session.token}; Path=/; Max-Age=604800; SameSite=Lax`);
 
     return reply.send({
@@ -104,6 +179,21 @@ export const adminRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
       message: 'Autenticado com sucesso.',
       token: session.token,
       user: session.username,
+      role: session.role,
+      accountId: session.accountId || null,
+    });
+  });
+
+  // 3.1. Dados da Sessão Atual
+  app.get('/admin/api/me', async (req, reply) => {
+    const session = (req as any).adminSession;
+    return reply.send({
+      success: true,
+      data: {
+        username: session?.username || 'admin',
+        role: session?.role || 'admin',
+        accountId: session?.accountId || null,
+      },
     });
   });
 
@@ -120,16 +210,39 @@ export const adminRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
     });
   });
 
+  // 4.1. Status do WhatsApp
+  app.get('/admin/api/status', async (req, reply) => {
+    return reply.send({
+      success: true,
+      accountId: req.tenant.accountId,
+      data: req.tenant.waClient.getStatus(),
+    });
+  });
+
+  // 4.2. Status da Fila Anti-Ban
+  app.get('/admin/api/queue-status', async (req, reply) => {
+    return reply.send({
+      success: true,
+      accountId: req.tenant.accountId,
+      data: req.tenant.antiBanQueue.getQueueStatus(),
+    });
+  });
+
   // 5. Overview / KPIs e Gráficos
   app.get('/admin/api/overview', async (req, reply) => {
-    const stats = messageStore.getOverviewStats();
-    const recent = messageStore.getMessages({ limit: 6 });
+    const store = req.tenant.messageStore;
+    const stats = store.getOverviewStats();
+    const recent = store.getMessages({ limit: 6 });
+    const recentDirect = store.getMessages({ limit: 6, chatType: 'direct' });
+    const recentGroup = store.getMessages({ limit: 6, chatType: 'group' });
 
     return reply.send({
       success: true,
       data: {
         ...stats,
         recentActivity: recent.messages,
+        recentDirectMessages: recentDirect.messages,
+        recentGroupMessages: recentGroup.messages,
       },
     });
   });
@@ -141,12 +254,14 @@ export const adminRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
     const limit = parseInt(query?.limit || '20', 10);
     const search = query?.search || '';
     const status = query?.status || 'all';
+    const chatType = (['all', 'direct', 'group'].includes(query?.chatType) ? query.chatType : 'all') as 'all' | 'direct' | 'group';
 
-    const result = messageStore.getContacts({
+    const result = req.tenant.messageStore.getContacts({
       page,
       limit,
       search,
       respondedOnly: status === 'responded',
+      chatType,
     });
 
     return reply.send({
@@ -164,14 +279,16 @@ export const adminRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
     const status = query?.status || 'all';
     const search = query?.search || '';
     const phone = query?.phone || '';
+    const chatType = (['all', 'direct', 'group'].includes(query?.chatType) ? query.chatType : 'all') as 'all' | 'direct' | 'group';
 
-    const result = messageStore.getMessages({
+    const result = req.tenant.messageStore.getMessages({
       page,
       limit,
       direction: direction === 'all' ? undefined : direction,
       status: status === 'all' ? undefined : status,
       search,
       phone,
+      chatType,
     });
 
     return reply.send({
@@ -183,7 +300,7 @@ export const adminRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
   // 8. Conversa Completa com um Número (Chat View)
   app.get('/admin/api/conversation/:phone', async (req, reply) => {
     const { phone } = req.params as { phone: string };
-    const conversation = messageStore.getConversation(phone);
+    const conversation = req.tenant.messageStore.getConversation(phone);
 
     return reply.send({
       success: true,
@@ -203,7 +320,7 @@ export const adminRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
     }
 
     try {
-      const result = await antiBanQueue.enqueue(parsed.data);
+      const result = await req.tenant.antiBanQueue.enqueue(parsed.data);
       return reply.send({
         success: true,
         data: result,
@@ -228,7 +345,7 @@ export const adminRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
 
     try {
       const variations = getBrazilianPhoneVariations(parsed.data.phone);
-      const validJid = await waClient.checkNumberExists(variations);
+      const validJid = await req.tenant.waClient.checkNumberExists(variations);
 
       return reply.send({
         success: true,
@@ -256,18 +373,18 @@ export const adminRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
       });
     }
 
-    warmupTracker.setProfile(parsed.data.profile, parsed.data.customLimit);
+    req.tenant.warmupTracker.setProfile(parsed.data.profile, parsed.data.customLimit);
 
     return reply.send({
       success: true,
       message: `Perfil de aquecimento atualizado para ${parsed.data.profile}.`,
-      data: warmupTracker.getStats(),
+      data: req.tenant.warmupTracker.getStats(),
     });
   });
 
   // 12. Cancelar / Limpar Fila
   app.delete('/admin/api/queue', async (req, reply) => {
-    const count = antiBanQueue.clearQueue();
+    const count = req.tenant.antiBanQueue.clearQueue();
     return reply.send({
       success: true,
       message: `${count} mensagens removidas da fila.`,
@@ -278,12 +395,144 @@ export const adminRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
   app.get('/admin/api/export', async (req, reply) => {
     const query = req.query as any;
     const type = query?.type === 'contacts' ? 'contacts' : 'messages';
-    const csvData = messageStore.exportCsv(type);
-    const filename = `viamessaging_${type}_${new Date().toISOString().slice(0, 10)}.csv`;
+    const chatType = (['all', 'direct', 'group'].includes(query?.chatType) ? query.chatType : 'all') as 'all' | 'direct' | 'group';
+    const csvData = req.tenant.messageStore.exportCsv(type, chatType);
+    const suffix = chatType !== 'all' ? `_${chatType}` : '';
+    const filename = `viamessaging_${type}${suffix}_${new Date().toISOString().slice(0, 10)}.csv`;
 
     return reply
       .header('Content-Type', 'text/csv; charset=utf-8')
       .header('Content-Disposition', `attachment; filename="${filename}"`)
       .send('\uFEFF' + csvData);
+  });
+
+  // 14. Configuração de Captura de Mensagens de Grupos
+  app.get('/admin/api/group-capture', async (req, reply) => {
+    const groupConfig = req.tenant.getGroupCaptureConfig();
+    const groups = await req.tenant.waClient.getGroups();
+
+    return reply.send({
+      success: true,
+      accountId: req.tenant.accountId,
+      data: {
+        ...groupConfig,
+        groups,
+      },
+    });
+  });
+
+  app.post('/admin/api/group-capture', async (req, reply) => {
+    const parsed = GroupCaptureUpdateSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return reply.status(400).send({
+        success: false,
+        message: 'Dados inválidos para configuração de grupos.',
+        errors: parsed.error.format(),
+      });
+    }
+
+    const updated = req.tenant.updateGroupCaptureConfig(parsed.data);
+    return reply.send({
+      success: true,
+      accountId: req.tenant.accountId,
+      message: 'Configuração de captura de grupos salva com sucesso.',
+      data: updated,
+    });
+  });
+
+  // 15. Parâmetros / Configurações da Conta (Aba Configurações)
+  app.get('/admin/api/settings', async (req, reply) => {
+    const acc = req.account;
+    const antiban = req.tenant.getAntibanConfig();
+    const warmup = req.tenant.warmupTracker.getStats();
+    const groupCapture = req.tenant.getGroupCaptureConfig();
+    const whatsapp = req.tenant.waClient.getStatus();
+
+    return reply.send({
+      success: true,
+      data: {
+        id: req.tenant.accountId,
+        name: acc?.name || 'Conta',
+        username: acc?.username || '',
+        apiKey: acc?.apiKey || '',
+        webhookUrl: req.tenant.getWebhookUrl(),
+        active: acc?.active ?? true,
+        antiban: {
+          ...antiban,
+          warmupProfile: warmup.profile,
+          customDailyLimit: warmup.dailyLimit,
+        },
+        captureGroupMessages: groupCapture.captureGroupMessages,
+        captureGroupJid: groupCapture.captureGroupJid,
+        whatsapp,
+      },
+    });
+  });
+
+  app.patch('/admin/api/settings', async (req, reply) => {
+    const parsed = AccountSettingsPatchSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return reply.status(400).send({
+        success: false,
+        message: 'Dados inválidos para configurações.',
+        errors: parsed.error.format(),
+      });
+    }
+
+    const { name, webhookUrl, captureGroupMessages, captureGroupJid, antiban } = parsed.data;
+
+    if (req.account) {
+      accountStore.update(req.account.id, {
+        ...(name !== undefined ? { name } : {}),
+        ...(webhookUrl !== undefined ? { webhookUrl } : {}),
+        ...(captureGroupMessages !== undefined ? { captureGroupMessages } : {}),
+        ...(captureGroupJid !== undefined ? { captureGroupJid } : {}),
+        ...(antiban !== undefined ? { antiban } : {}),
+      });
+    }
+
+    if (antiban?.warmupProfile) {
+      req.tenant.warmupTracker.setProfile(antiban.warmupProfile, antiban.customDailyLimit);
+    }
+
+    const updatedAntiban = req.tenant.getAntibanConfig();
+    const updatedWarmup = req.tenant.warmupTracker.getStats();
+
+    return reply.send({
+      success: true,
+      message: 'Configurações do número salvas com sucesso.',
+      data: {
+        id: req.tenant.accountId,
+        name: accountStore.findById(req.tenant.accountId)?.name || req.account?.name || 'Conta',
+        webhookUrl: req.tenant.getWebhookUrl(),
+        antiban: {
+          ...updatedAntiban,
+          warmupProfile: updatedWarmup.profile,
+          customDailyLimit: updatedWarmup.dailyLimit,
+        },
+      },
+    });
+  });
+
+  // 16. Conectar / Desconectar WhatsApp da Conta
+  app.post('/admin/api/whatsapp/connect', async (req, reply) => {
+    const client = req.tenant.waClient;
+    const status = client.getStatus();
+    if (status.state === 'DISCONNECTED') {
+      client.initialize().catch(() => {});
+    }
+    return reply.send({
+      success: true,
+      data: client.getStatus(),
+    });
+  });
+
+  app.post('/admin/api/whatsapp/disconnect', async (req, reply) => {
+    req.tenant.waClient.clearSession();
+    return reply.send({
+      success: true,
+      message: 'WhatsApp desconectado com sucesso.',
+      data: req.tenant.waClient.getStatus(),
+    });
   });
 };

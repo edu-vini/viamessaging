@@ -50,7 +50,7 @@ export function renderLoginHtml(): string {
             name="username" 
             required 
             autofocus
-            placeholder="admin" 
+            placeholder="Seu usuário" 
             class="w-full bg-slate-800/80 border border-slate-700/80 rounded-xl pl-10 pr-3.5 py-2.5 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-emerald-500 focus:ring-1 focus:ring-emerald-500 transition"
           >
         </div>
@@ -155,7 +155,13 @@ export function renderLoginHtml(): string {
           // Salva token no cookie e localStorage
           document.cookie = 'viamessaging_session=' + encodeURIComponent(data.token) + '; path=/; max-age=604800; SameSite=Lax';
           localStorage.setItem('viamessaging_session', data.token);
-          localStorage.setItem('viamessaging_username', data.user || 'admin');
+          localStorage.setItem('viamessaging_username', data.user || '');
+          localStorage.setItem('viamessaging_role', data.role || 'admin');
+          if (data.accountId) {
+            localStorage.setItem('viamessaging_account_id', data.accountId);
+          } else {
+            localStorage.removeItem('viamessaging_account_id');
+          }
 
           btn.innerHTML = '<i class="fa-solid fa-check"></i><span>Conectado! Redirecionando...</span>';
           setTimeout(() => {

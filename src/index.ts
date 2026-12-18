@@ -7,6 +7,10 @@ import { authRoutes } from './routes/auth.routes';
 import { messageRoutes } from './routes/message.routes';
 import { configRoutes } from './routes/config.routes';
 import { adminRoutes } from './routes/admin.routes';
+import { accountRoutes } from './routes/account.routes';
+import { authService } from './admin/auth.service';
+import { accountStore } from './accounts/accountStore';
+import { tenantManager } from './accounts/tenantManager';
 
 async function bootstrap() {
   const app = Fastify({
@@ -17,30 +21,115 @@ async function bootstrap() {
     origin: '*',
   });
 
-  // Middleware de Autenticação por Chave de API
+  // Middleware de Autenticação Multi-Tenant (Chave de API da conta, Chave Mestre ou Sessão Admin)
   app.addHook('onRequest', async (req, reply) => {
-    // Rotas públicas ou controladas por sessão de usuário no painel administrativo
+    const reqPath = req.url.split('?')[0];
+    const query = (req.query as any) || {};
+    const providedKey = (req.headers['x-api-key'] || query.key) as string | undefined;
+    const requestedAccountId = (req.headers['x-account-id'] || query.accountId) as string | undefined;
+
+    req.isMaster = false;
+    req.account = null;
+    req.tenant = tenantManager.getTenant('default');
+
+    // 1. Rotas públicas ou controladas pela interface do painel
     if (
-      req.url === '/login' ||
-      req.url.startsWith('/login?') ||
-      req.url === '/admin' ||
-      req.url.startsWith('/admin?') ||
-      req.url.startsWith('/admin/api/') ||
-      req.url === '/dashboard' ||
-      req.url.startsWith('/auth/qr') ||
-      req.url === '/health' ||
-      req.url === '/'
+      reqPath === '/login' ||
+      reqPath === '/admin' ||
+      reqPath.startsWith('/admin/api/') ||
+      reqPath === '/dashboard' ||
+      reqPath === '/health' ||
+      reqPath === '/'
     ) {
       return;
     }
 
-    const providedKey = req.headers['x-api-key'] || (req.query as any)?.key;
-    if (config.apiKey && providedKey !== config.apiKey) {
+    // 2. Se a requisição possui uma sessão válida (via cookie ou bearer), aplica o escopo (admin ou conta)
+    const sessionToken = authService.extractToken(req);
+    const session = authService.getSession(sessionToken);
+    if (session) {
+      if (session.role === 'admin') {
+        req.isMaster = true;
+        if (requestedAccountId && requestedAccountId !== 'default') {
+          const acc = accountStore.findById(requestedAccountId);
+          if (acc) {
+            req.account = acc;
+            req.tenant = tenantManager.getTenant(acc.id);
+          }
+        }
+        return;
+      }
+
+      if (session.role === 'account' && session.accountId) {
+        const acc = accountStore.findById(session.accountId);
+        if (!acc || !acc.active) {
+          return reply.status(403).send({
+            success: false,
+            message: 'Esta conta está desativada ou não existe.',
+          });
+        }
+        if (requestedAccountId && requestedAccountId !== session.accountId) {
+          return reply.status(403).send({
+            success: false,
+            message: 'Acesso negado a outra conta.',
+          });
+        }
+        req.isMaster = false;
+        req.account = acc;
+        req.tenant = tenantManager.getTenant(acc.id);
+        return;
+      }
+    }
+
+    // 3. Autenticação por token x-api-key (ou ?key=)
+    if (providedKey) {
+      // 3a. Verifica se é uma chave de conta (tenant)
+      const tenantAccount = accountStore.findByApiKey(providedKey);
+      if (tenantAccount) {
+        if (!tenantAccount.active) {
+          return reply.status(403).send({
+            success: false,
+            message: 'Esta conta está desativada.',
+          });
+        }
+        req.account = tenantAccount;
+        req.tenant = tenantManager.getTenant(tenantAccount.id);
+        req.isMaster = false;
+        return;
+      }
+
+      // 3b. Verifica se é a chave mestre (MASTER_API_KEY / API_KEY)
+      if (providedKey === config.masterApiKey || (config.apiKey && providedKey === config.apiKey)) {
+        req.isMaster = true;
+        if (requestedAccountId && requestedAccountId !== 'default') {
+          const acc = accountStore.findById(requestedAccountId);
+          if (!acc) {
+            return reply.status(404).send({
+              success: false,
+              message: `Conta "${requestedAccountId}" não encontrada.`,
+            });
+          }
+          req.account = acc;
+          req.tenant = tenantManager.getTenant(acc.id);
+        }
+        return;
+      }
+
       return reply.status(401).send({
         success: false,
-        message: 'Acesso não autorizado. Envie o cabeçalho "x-api-key" com seu token configurado.',
+        message: 'Chave de API inválida.',
       });
     }
+
+    // 4. Página HTML /auth/qr sem chave continua acessível para a conta default (retrocompatibilidade)
+    if (reqPath === '/auth/qr') {
+      return;
+    }
+
+    return reply.status(401).send({
+      success: false,
+      message: 'Acesso não autorizado. Envie o cabeçalho "x-api-key" com o token da conta.',
+    });
   });
 
   // Health check endpoint
@@ -74,15 +163,14 @@ async function bootstrap() {
   });
 
   // Registrar Rotas
+  await app.register(accountRoutes);
   await app.register(authRoutes);
   await app.register(messageRoutes);
   await app.register(configRoutes);
   await app.register(adminRoutes);
 
-  // Inicializar WhatsApp Client
-  waClient.initialize().catch((err) => {
-    logger.error({ err }, 'Erro fatal ao conectar no WhatsApp');
-  });
+  // Inicializar WhatsApp Clients (default + contas com sessão salva)
+  tenantManager.initializeSavedTenants();
 
   // Iniciar servidor HTTP
   try {

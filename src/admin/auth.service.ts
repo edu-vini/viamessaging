@@ -4,10 +4,15 @@ import path from 'path';
 import { FastifyRequest } from 'fastify';
 import { config } from '../config';
 import { logger } from '../utils/logger';
+import { accountStore } from '../accounts/accountStore';
+
+export type SessionRole = 'admin' | 'account';
 
 export interface AdminSession {
   token: string;
   username: string;
+  role: SessionRole;
+  accountId?: string;
   createdAt: number;
   expiresAt: number;
 }
@@ -31,7 +36,10 @@ export class AuthService {
         const now = Date.now();
         for (const s of list) {
           if (s.expiresAt > now) {
-            this.sessions.set(s.token, s);
+            this.sessions.set(s.token, {
+              ...s,
+              role: s.role || 'admin',
+            });
           }
         }
       }
@@ -60,19 +68,47 @@ export class AuthService {
     return username.trim() === expectedUser && password === expectedPass;
   }
 
-  public createSession(username: string): AdminSession {
+  public authenticate(
+    username?: string,
+    password?: string
+  ): { username: string; role: SessionRole; accountId?: string } | null {
+    if (!username || !password) return null;
+
+    if (this.validateCredentials(username, password)) {
+      return {
+        username: config.admin.username,
+        role: 'admin',
+      };
+    }
+
+    const account = accountStore.findByUsername(username);
+    if (account && account.active && accountStore.verifyPassword(account, password)) {
+      return {
+        username: account.username!,
+        role: 'account',
+        accountId: account.id,
+      };
+    }
+
+    return null;
+  }
+
+  public createSession(params: string | { username: string; role: SessionRole; accountId?: string }): AdminSession {
     const token = crypto.randomBytes(32).toString('hex');
     const now = Date.now();
+    const info = typeof params === 'string' ? { username: params, role: 'admin' as SessionRole } : params;
     const session: AdminSession = {
       token,
-      username,
+      username: info.username,
+      role: info.role,
+      ...(info.accountId ? { accountId: info.accountId } : {}),
       createdAt: now,
       expiresAt: now + this.SESSION_DURATION_MS,
     };
 
     this.sessions.set(token, session);
     this.saveSessions();
-    logger.info({ username }, 'Nova sessão de administrador criada.');
+    logger.info({ username: session.username, role: session.role, accountId: session.accountId }, 'Nova sessão criada.');
     return session;
   }
 

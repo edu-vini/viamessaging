@@ -1,7 +1,5 @@
 import { FastifyInstance, FastifyPluginAsync } from 'fastify';
 import { z } from 'zod';
-import { antiBanQueue } from '../antiban/queue';
-import { waClient } from '../whatsapp/client';
 import { getBrazilianPhoneVariations } from '../utils/phone';
 
 const SendMessageSchema = z.object({
@@ -28,7 +26,7 @@ export const messageRoutes: FastifyPluginAsync = async (app: FastifyInstance) =>
     }
 
     try {
-      const result = await antiBanQueue.enqueue(parseResult.data);
+      const result = await req.tenant.antiBanQueue.enqueue(parseResult.data);
       return reply.send({
         success: true,
         data: result,
@@ -53,7 +51,7 @@ export const messageRoutes: FastifyPluginAsync = async (app: FastifyInstance) =>
 
     try {
       const variations = getBrazilianPhoneVariations(parseResult.data.phone);
-      const validJid = await waClient.checkNumberExists(variations);
+      const validJid = await req.tenant.waClient.checkNumberExists(variations);
 
       return reply.send({
         success: true,
@@ -75,13 +73,13 @@ export const messageRoutes: FastifyPluginAsync = async (app: FastifyInstance) =>
   app.get('/message/queue', async (req, reply) => {
     return reply.send({
       success: true,
-      data: antiBanQueue.getQueueStatus(),
+      data: req.tenant.antiBanQueue.getQueueStatus(),
     });
   });
 
   // Cancelar/Limpar fila de envio
   app.delete('/message/queue', async (req, reply) => {
-    const clearedCount = antiBanQueue.clearQueue();
+    const clearedCount = req.tenant.antiBanQueue.clearQueue();
     return reply.send({
       success: true,
       message: `${clearedCount} mensagens foram removidas da fila com sucesso.`,

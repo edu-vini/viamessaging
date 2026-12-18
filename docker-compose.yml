@@ -11,6 +11,7 @@ services:
       - PORT=3333
       - HOST=0.0.0.0
       - API_KEY=${API_KEY:-via_secret_token_123456}
+      - MASTER_API_KEY=${MASTER_API_KEY:-via_secret_token_123456}
       - ADMIN_USERNAME=${ADMIN_USERNAME:-admin}
       - ADMIN_PASSWORD=${ADMIN_PASSWORD:-admin123}
       - DATA_DIR=/app/data
@@ -26,6 +27,8 @@ services:
       - ANTIBAN_NIGHT_SLEEP_END_HOUR=${ANTIBAN_NIGHT_SLEEP_END_HOUR:-8}
       - ANTIBAN_WARMUP_PROFILE=${ANTIBAN_WARMUP_PROFILE:-NEW_CHIP}
       - ANTIBAN_CUSTOM_DAILY_LIMIT=${ANTIBAN_CUSTOM_DAILY_LIMIT:-20}
-      - WEBHOOK_URL=${WEBHOOK_URL:-}
+      - WEBHOOK_URL=${WEBHOOK_URL:-http://host.docker.internal:8001/api/webhooks/viamessaging}
+      - CAPTURE_GROUP_MESSAGES=${CAPTURE_GROUP_MESSAGES:-true}
+      - CAPTURE_GROUP_JID=${CAPTURE_GROUP_JID:-}
     volumes:
       - ./data:/app/data

@@ -3,10 +3,16 @@ import path from 'path';
 
 dotenv.config();
 
+export interface GroupCaptureConfig {
+  captureGroupMessages: boolean;
+  captureGroupJid: string;
+}
+
 export const config = {
   port: parseInt(process.env.PORT || '3333', 10),
   host: process.env.HOST || '0.0.0.0',
   apiKey: process.env.API_KEY || 'via_secret_token_123456',
+  masterApiKey: process.env.MASTER_API_KEY || process.env.API_KEY || 'via_secret_token_123456',
   dataDir: process.env.DATA_DIR || path.join(process.cwd(), 'data'),
   
   antiban: {
@@ -25,6 +31,8 @@ export const config = {
   },
 
   webhookUrl: process.env.WEBHOOK_URL || '',
+  captureGroupMessages: process.env.CAPTURE_GROUP_MESSAGES !== 'false',
+  captureGroupJid: process.env.CAPTURE_GROUP_JID || '',
 
   admin: {
     username: process.env.ADMIN_USERNAME || 'admin',

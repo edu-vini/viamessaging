@@ -3,3 +3,6 @@ dist
 data/sessions
 data/*.log
 .git
+.env*
+.secrets
+.agents

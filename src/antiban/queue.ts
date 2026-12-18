@@ -1,28 +1,45 @@
 import { config } from '../config';
 import { logger } from '../utils/logger';
-import { waClient } from '../whatsapp/client';
+import { WhatsAppClient, waClient } from '../whatsapp/client';
 import { QueuedMessage, SendMessageOptions } from '../whatsapp/types';
 import { parseSpintax, addAntiHashJitter } from './spintax';
 import { evaluateMessageSafety } from './safety';
-import { warmupTracker } from './warmup';
+import { WarmupTracker, warmupTracker } from './warmup';
 import { getBrazilianPhoneVariations } from '../utils/phone';
-import { messageStore } from '../storage/messageStore';
+import { MessageStore, messageStore } from '../storage/messageStore';
+
+export interface AntiBanQueueDeps {
+  waClient?: WhatsAppClient;
+  warmupTracker?: WarmupTracker;
+  messageStore?: MessageStore;
+  getAntibanConfig?: () => typeof config.antiban;
+}
 
 export class AntiBanQueue {
   private queue: QueuedMessage[] = [];
   private isProcessing = false;
   private consecutiveSent = 0;
   private recentSentHistory: QueuedMessage[] = [];
+  private client: WhatsAppClient;
+  private warmup: WarmupTracker;
+  private store: MessageStore;
+  private getAntibanConfig: () => typeof config.antiban;
 
-  constructor() {}
+  constructor(deps?: AntiBanQueueDeps) {
+    this.client = deps?.waClient || waClient;
+    this.warmup = deps?.warmupTracker || warmupTracker;
+    this.store = deps?.messageStore || messageStore;
+    this.getAntibanConfig = deps?.getAntibanConfig || (() => config.antiban);
+  }
 
   public getQueueStatus() {
+    const antiban = this.getAntibanConfig();
     return {
       isProcessing: this.isProcessing,
       queueLength: this.queue.length,
       pendingCount: this.queue.filter(m => m.status === 'PENDING').length,
       consecutiveSentInBatch: this.consecutiveSent,
-      coolDownThreshold: config.antiban.coolDownEveryN,
+      coolDownThreshold: antiban.coolDownEveryN,
       recentHistory: this.recentSentHistory.slice(-10),
     };
   }
@@ -52,7 +69,7 @@ export class AntiBanQueue {
     }
 
     // 3. Checar cota de aquecimento
-    const quota = warmupTracker.canSend();
+    const quota = this.warmup.canSend();
     if (!quota.allowed) {
       throw new Error(`Envio recusado: ${quota.reason}`);
     }
@@ -102,19 +119,20 @@ export class AntiBanQueue {
 
   private async processLoop(): Promise<void> {
     while (this.queue.length > 0) {
+      const antiban = this.getAntibanConfig();
       // 1. Verificar se o cliente WhatsApp está conectado
-      if (!waClient.isReady()) {
+      if (!this.client.isReady()) {
         logger.warn('WhatsApp desconectado. Aguardando 10 segundos antes de tentar novamente...');
         await this.sleep(10000);
         continue;
       }
 
       // 2. Verificar Modo Noturno (Sleep Mode)
-      if (config.antiban.nightSleepEnabled) {
+      if (antiban.nightSleepEnabled) {
         const currentHour = new Date().getHours();
-        const isNight = config.antiban.nightSleepStartHour > config.antiban.nightSleepEndHour
-          ? (currentHour >= config.antiban.nightSleepStartHour || currentHour < config.antiban.nightSleepEndHour)
-          : (currentHour >= config.antiban.nightSleepStartHour && currentHour < config.antiban.nightSleepEndHour);
+        const isNight = antiban.nightSleepStartHour > antiban.nightSleepEndHour
+          ? (currentHour >= antiban.nightSleepStartHour || currentHour < antiban.nightSleepEndHour)
+          : (currentHour >= antiban.nightSleepStartHour && currentHour < antiban.nightSleepEndHour);
 
         if (isNight) {
           const nextItem = this.queue[0];
@@ -127,13 +145,13 @@ export class AntiBanQueue {
       }
 
       // 3. Verificar se precisa de pausa de resfriamento (Cool-down)
-      if (this.consecutiveSent >= config.antiban.coolDownEveryN) {
+      if (this.consecutiveSent >= antiban.coolDownEveryN) {
         logger.info(
-          { consecutiveSent: this.consecutiveSent, coolDownMinutes: config.antiban.coolDownMinutes },
-          `Atingido o lote de ${config.antiban.coolDownEveryN} mensagens. Iniciando pausa de resfriamento (cool-down) de ${config.antiban.coolDownMinutes} minutos...`
+          { consecutiveSent: this.consecutiveSent, coolDownMinutes: antiban.coolDownMinutes },
+          `Atingido o lote de ${antiban.coolDownEveryN} mensagens. Iniciando pausa de resfriamento (cool-down) de ${antiban.coolDownMinutes} minutos...`
         );
         this.consecutiveSent = 0;
-        await this.sleep(config.antiban.coolDownMinutes * 60 * 1000);
+        await this.sleep(antiban.coolDownMinutes * 60 * 1000);
       }
 
       // 4. Pegar próximo item
@@ -143,16 +161,18 @@ export class AntiBanQueue {
       item.status = 'PROCESSING';
 
       try {
-        await this.sendMessageWithHumanEmulation(item);
+        const waMessageId = await this.sendMessageWithHumanEmulation(item);
         item.status = 'SENT';
         this.consecutiveSent++;
-        warmupTracker.incrementSent();
+        this.warmup.incrementSent();
         this.recentSentHistory.push(item);
         if (this.recentSentHistory.length > 50) this.recentSentHistory.shift();
 
         // Registra disparo com sucesso no MessageStore persistente
-        messageStore.recordOutbound({
+        this.store.recordOutbound({
           id: item.id,
+          waMessageId,
+          source: 'api',
           phone: item.phone,
           jid: item.targetJid,
           content: item.finalMessage,
@@ -164,8 +184,8 @@ export class AntiBanQueue {
         // 5. Aplicar atraso aleatório (Jitter gaussiano simulado)
         if (this.queue.length > 0) {
           const delaySeconds = this.getRandomDelay(
-            config.antiban.minDelaySeconds,
-            config.antiban.maxDelaySeconds
+            antiban.minDelaySeconds,
+            antiban.maxDelaySeconds
           );
           logger.info({ delaySeconds, remainingInQueue: this.queue.length }, `Aguardando ${delaySeconds}s antes da próxima mensagem para evitar detecção de robô.`);
           await this.sleep(delaySeconds * 1000);
@@ -174,11 +194,11 @@ export class AntiBanQueue {
       } catch (err: any) {
         item.status = 'FAILED';
         item.error = err.message || 'Falha no envio';
-        warmupTracker.incrementFailed();
+        this.warmup.incrementFailed();
         this.recentSentHistory.push(item);
 
         // Registra falha no MessageStore persistente
-        messageStore.recordOutbound({
+        this.store.recordOutbound({
           id: item.id,
           phone: item.phone,
           jid: item.targetJid,
@@ -189,7 +209,7 @@ export class AntiBanQueue {
           error: item.error,
         });
 
-        logger.error({ id: item.id, phone: item.phone, error: item.error }, 'Falha ao processar mensagem na fila.');
+        logger.error({ id: item.id, phone: item.phone, error: item.error, err }, 'Falha ao processar mensagem na fila.');
       }
     }
 
@@ -197,15 +217,16 @@ export class AntiBanQueue {
     logger.info('Fila de mensagens concluída.');
   }
 
-  private async sendMessageWithHumanEmulation(item: QueuedMessage): Promise<void> {
-    const sock = waClient.getRawSocket();
+  private async sendMessageWithHumanEmulation(item: QueuedMessage): Promise<string | undefined> {
+    const antiban = this.getAntibanConfig();
+    const sock = this.client.getRawSocket();
     if (!sock) {
       throw new Error('Socket do WhatsApp indisponível.');
     }
 
     // A. Validação prévia no WhatsApp para evitar telemetria de número inexistente
     const variations = getBrazilianPhoneVariations(item.phone);
-    const validJid = await waClient.checkNumberExists(variations);
+    const validJid = await this.client.checkNumberExists(variations);
     if (!validJid) {
       throw new Error(`O número ${item.phone} não está registrado no WhatsApp.`);
     }
@@ -213,12 +234,12 @@ export class AntiBanQueue {
     item.targetJid = validJid;
 
     // B. Simulação de Presença "Digitando..." proporcional ao tamanho do texto
-    if (config.antiban.simulateTyping) {
+    if (antiban.simulateTyping) {
       const charCount = item.finalMessage.length;
       // Calcula tempo aproximado: ~40 chars por segundo, respeitando min e max
       const calculatedSeconds = Math.max(
-        config.antiban.minTypingSeconds,
-        Math.min(config.antiban.maxTypingSeconds, Math.round(charCount / 35))
+        antiban.minTypingSeconds,
+        Math.min(antiban.maxTypingSeconds, Math.round(charCount / 35))
       );
 
       logger.info({ phone: item.phone, typingDuration: `${calculatedSeconds}s` }, 'Simulando digitação humana (composing)...');
@@ -237,8 +258,13 @@ export class AntiBanQueue {
     }
 
     // C. Disparo real da mensagem
-    await sock.sendMessage(validJid, { text: item.finalMessage });
-    logger.info({ id: item.id, targetJid: validJid }, 'Mensagem disparada com sucesso via Baileys.');
+    const sent = await sock.sendMessage(validJid, { text: item.finalMessage });
+    const waMessageId = sent?.key?.id || undefined;
+    if (waMessageId) {
+      this.client.markApiSentMessage(waMessageId);
+    }
+    logger.info({ id: item.id, waMessageId, targetJid: validJid }, 'Mensagem disparada com sucesso via Baileys.');
+    return waMessageId;
   }
 
   private getRandomDelay(min: number, max: number): number {
