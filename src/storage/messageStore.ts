@@ -42,10 +42,18 @@ export function isGroupJid(jid?: string): boolean {
   return typeof jid === 'string' && jid.endsWith('@g.us');
 }
 
+export interface StoredChat {
+  phone: string;
+  jid: string;
+  name?: string;
+  conversationTimestamp?: number;
+}
+
 export interface MessageStoreData {
   messages: StoredMessage[];
   contacts: Record<string, ContactSummary>;
   addressBook?: Record<string, string>;
+  chats?: Record<string, StoredChat>;
   baselineSent: number;
   baselineInbound: number;
   lastUpdated: string;
@@ -121,6 +129,7 @@ export class MessageStore {
         const parsed = JSON.parse(raw);
         if (Array.isArray(parsed.messages) && parsed.contacts) {
           parsed.addressBook = parsed.addressBook || {};
+          parsed.chats = parsed.chats || {};
           return parsed;
         }
       }
@@ -144,6 +153,7 @@ export class MessageStore {
       messages: [],
       contacts: {},
       addressBook: {},
+      chats: {},
       baselineSent,
       baselineInbound,
       lastUpdated: new Date().toISOString(),
@@ -448,6 +458,34 @@ export class MessageStore {
     return true;
   }
 
+  /**
+   * Resolve um identificador numérico @lid para o telefone real usando os arquivos
+   * `lid-mapping-<lid>_reverse.json` salvos pela sessão do Baileys.
+   */
+  private resolveLidPhoneFromSession(lidPhone: string, sessionDir: string): string | null {
+    if (!lidPhone || !fs.existsSync(sessionDir)) {
+      return null;
+    }
+
+    const mappingFile = path.join(sessionDir, `lid-mapping-${lidPhone}_reverse.json`);
+    if (!fs.existsSync(mappingFile)) {
+      return null;
+    }
+
+    try {
+      const raw = fs.readFileSync(mappingFile, 'utf-8');
+      const parsed = JSON.parse(raw);
+      if (typeof parsed === 'string' && parsed.trim()) {
+        const realPhone = sanitizePhoneNumber(parsed.replace(/:.*$/, ''));
+        return realPhone || null;
+      }
+    } catch (err) {
+      logger.warn({ err, lidPhone }, 'Falha ao ler arquivo de mapeamento @lid.');
+    }
+
+    return null;
+  }
+
   public reconcileLidContactsFromSessions(sessionDir: string): number {
     if (!fs.existsSync(sessionDir)) {
       return 0;
@@ -467,21 +505,9 @@ export class MessageStore {
 
     let mergedCount = 0;
     for (const lidPhone of lidPhones) {
-      if (!lidPhone) continue;
-      const mappingFile = path.join(sessionDir, `lid-mapping-${lidPhone}_reverse.json`);
-      if (!fs.existsSync(mappingFile)) continue;
-
-      try {
-        const raw = fs.readFileSync(mappingFile, 'utf-8');
-        const parsed = JSON.parse(raw);
-        if (typeof parsed === 'string' && parsed.trim()) {
-          const realPhone = sanitizePhoneNumber(parsed.replace(/:.*$/, ''));
-          if (realPhone && this.mergeLidContact(lidPhone, realPhone, `${realPhone}@s.whatsapp.net`)) {
-            mergedCount++;
-          }
-        }
-      } catch (err) {
-        logger.warn({ err, lidPhone }, 'Falha ao ler arquivo de mapeamento @lid.');
+      const realPhone = this.resolveLidPhoneFromSession(lidPhone, sessionDir);
+      if (realPhone && this.mergeLidContact(lidPhone, realPhone, `${realPhone}@s.whatsapp.net`)) {
+        mergedCount++;
       }
     }
 
@@ -787,6 +813,90 @@ export class MessageStore {
       contact,
       messages,
     };
+  }
+
+  /**
+   * Persiste conversas individuais recebidas do histórico do Baileys (ignorando grupos/broadcasts).
+   */
+  public syncChatsFromBaileys(chats: any[], sessionDir: string = path.join(this.dataDir, 'sessions')): number {
+    if (!Array.isArray(chats) || chats.length === 0) {
+      return 0;
+    }
+
+    this.data.chats = this.data.chats || {};
+    let syncedCount = 0;
+
+    for (const chat of chats) {
+      const chatId = typeof chat?.id === 'string' ? chat.id.trim() : '';
+      if (!chatId) continue;
+
+      if (
+        chatId.includes('@g.us') ||
+        chatId.includes('@broadcast') ||
+        chatId.includes('@newsletter') ||
+        chatId === 'status@broadcast'
+      ) {
+        continue;
+      }
+
+      let phone = '';
+      let jid = '';
+
+      if (chatId.endsWith('@lid')) {
+        const lidPhone = chatId.split('@')[0].split(':')[0].replace(/\D/g, '');
+        const realPhone = this.resolveLidPhoneFromSession(lidPhone, sessionDir);
+        if (!realPhone) continue;
+        phone = realPhone;
+        jid = `${realPhone}@s.whatsapp.net`;
+      } else if (chatId.endsWith('@s.whatsapp.net')) {
+        phone = chatId.split('@')[0].replace(/\D/g, '');
+        if (!phone) continue;
+        jid = `${phone}@s.whatsapp.net`;
+      } else {
+        continue;
+      }
+
+      const existing = this.data.chats[phone];
+      const rawName = typeof chat?.name === 'string' ? chat.name.trim() : '';
+      const name = this.data.addressBook?.[phone] || rawName || existing?.name || phone;
+
+      const tsRaw = chat?.conversationTimestamp;
+      let conversationTimestamp = existing?.conversationTimestamp;
+      if (typeof tsRaw === 'number' && Number.isFinite(tsRaw) && tsRaw > 0) {
+        conversationTimestamp = tsRaw;
+      } else if (tsRaw && typeof tsRaw === 'object' && typeof tsRaw.toNumber === 'function') {
+        const num = tsRaw.toNumber();
+        if (Number.isFinite(num) && num > 0) {
+          conversationTimestamp = num;
+        }
+      } else if (tsRaw != null) {
+        const num = Number(tsRaw);
+        if (Number.isFinite(num) && num > 0) {
+          conversationTimestamp = num;
+        }
+      }
+
+      this.data.chats[phone] = {
+        phone,
+        jid,
+        name,
+        ...(conversationTimestamp !== undefined ? { conversationTimestamp } : {}),
+      };
+      syncedCount++;
+    }
+
+    if (syncedCount > 0) {
+      this.scheduleSave();
+    }
+
+    return syncedCount;
+  }
+
+  public getChats(): StoredChat[] {
+    return Object.values(this.data.chats || {}).map(chat => ({
+      ...chat,
+      name: this.data.addressBook?.[chat.phone] || chat.name || chat.phone,
+    }));
   }
 
   public exportCsv(type: 'messages' | 'contacts', chatType: 'all' | 'direct' | 'group' = 'all'): string {

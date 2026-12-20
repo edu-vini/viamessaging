@@ -270,6 +270,14 @@ export const adminRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
     });
   });
 
+  // 6b. Lista de Chats individuais sincronizados do histórico
+  app.get('/admin/api/chats', async (req, reply) => {
+    return reply.send({
+      success: true,
+      data: req.tenant.messageStore.getChats(),
+    });
+  });
+
   // 7. Histórico de Mensagens
   app.get('/admin/api/messages', async (req, reply) => {
     const query = req.query as any;

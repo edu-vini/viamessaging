@@ -106,7 +106,7 @@ export class WhatsAppClient {
         auth,
         // Usando identificador oficial de Desktop macOS/Chrome
         browser: Browsers.macOS('Desktop'),
-        syncFullHistory: false,
+        syncFullHistory: true,
         markOnlineOnConnect: true,
         logger: baileysLogger as any,
       });
@@ -122,9 +122,18 @@ export class WhatsAppClient {
         await this.syncContactsFromBaileys(updates);
       });
 
-      sock.ev.on('messaging-history.set', async ({ contacts }) => {
+      sock.ev.on('messaging-history.set', async ({ chats, contacts }) => {
         if (contacts?.length) {
           await this.syncContactsFromBaileys(contacts);
+        }
+        if (chats?.length) {
+          this.store.syncChatsFromBaileys(chats, this.sessionDir);
+        }
+      });
+
+      sock.ev.on('chats.upsert', (chats) => {
+        if (chats?.length) {
+          this.store.syncChatsFromBaileys(chats, this.sessionDir);
         }
       });
 

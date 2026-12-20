@@ -85,4 +85,12 @@ export const messageRoutes: FastifyPluginAsync = async (app: FastifyInstance) =>
       message: `${clearedCount} mensagens foram removidas da fila com sucesso.`,
     });
   });
+
+  // Listar conversas individuais sincronizadas do histórico (sem grupos)
+  app.get('/chats', async (req, reply) => {
+    return reply.send({
+      success: true,
+      data: req.tenant.messageStore.getChats(),
+    });
+  });
 };
